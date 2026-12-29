@@ -39,6 +39,8 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const DOCK_CLASS: PCWSTR = w!("IstmoraDock");
+/// Los de los demás monitores. Las órdenes de fuera van siempre al principal.
+pub const DOCK_CLASS_2: PCWSTR = w!("IstmoraDock2");
 pub const WM_ACT: u32 = WM_APP + 1;
 pub const WM_APPBAR: u32 = WM_APP + 2;
 const WM_REFRESH: u32 = WM_APP + 3;
@@ -68,6 +70,7 @@ pub enum Act {
     Apply(bool),
     Drop(DropHint, Vec<String>),
     QuitForeground,
+    Desktop,
 }
 
 thread_local! {
@@ -184,7 +187,8 @@ fn run() -> Result<()> {
         let queue = isla::glass::thread().ok();
         allow_dark_menus();
         let arrow = LoadCursorW(None, IDC_ARROW)?;
-        let classes: [(PCWSTR, WNDPROC); 5] = [
+        let classes: [(PCWSTR, WNDPROC); 6] = [
+            (DOCK_CLASS_2, Some(dock_proc)),
             (vista::CLASS, Some(vista::proc)),
             (DOCK_CLASS, Some(dock_proc)),
             (stack::CLASS, Some(stack::proc)),
@@ -200,20 +204,7 @@ fn run() -> Result<()> {
                 ..Default::default()
             });
         }
-        let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            DOCK_CLASS,
-            w!("Istmora"),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            None,
-            None,
-            instance(),
-            None,
-        )?;
+        let hwnd = dock::window(DOCK_CLASS)?;
         MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::Relaxed);
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
@@ -227,8 +218,7 @@ fn run() -> Result<()> {
         taskbar::spawn_watchdog();
         with_dock(|d| d.apply(true));
 
-        let target: IDropTarget = drop::Target::default().into();
-        let _ = RegisterDragDrop(hwnd, &target);
+        drop::register(hwnd);
         let _ = RegisterShellHookWindow(hwnd);
         let _ = RegisterHotKey(hwnd, HK_NAV, MOD_WIN | MOD_NOREPEAT, VK_F3.0 as u32);
         let _ = RegisterHotKey(hwnd, HK_QUIT, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, VK_Q.0 as u32);
@@ -259,7 +249,7 @@ fn run() -> Result<()> {
         let t1 = t0.elapsed();
         island::finish();
         with_dock(|d| d.glass = None);
-        drop(queue);
+        std::mem::drop(queue);
         if cfg!(feature = "sim") {
             let _ = std::fs::write(config::base_dir().join("cierre.txt"), format!("barra {t1:?}, isla {:?}", t0.elapsed() - t1));
         }
@@ -360,6 +350,15 @@ unsafe extern "system" fn dock_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         let k = with_dock(|d| d.scale).unwrap_or(1.0);
         ((l.0 & 0xFFFF) as i16 as f32 / k, ((l.0 >> 16) & 0xFFFF) as i16 as f32 / k)
     };
+    let main = h.0 as isize == MAIN_HWND.load(Ordering::Relaxed);
+    // Lo que es de un monitor concreto pasa a ser asunto de su dock.
+    let local = matches!(
+        m,
+        WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_RBUTTONUP | WM_MBUTTONUP | WM_KEYDOWN | WM_KILLFOCUS | WM_HOTKEY
+    ) || cfg!(feature = "sim") && m == WM_APP + 90;
+    if local && with_dock(|d| d.select(h)) == Some(false) {
+        return LRESULT(0);
+    }
     match m {
         WM_MOUSEMOVE => {
             let p = xy();
@@ -369,7 +368,7 @@ unsafe extern "system" fn dock_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 d.mouse = Some(p);
                 d.kbd = None;
-                d.dirty = true;
+                d.redraw = true;
                 if d.drag.is_some() {
                     d.drag_move();
                 }
@@ -411,16 +410,25 @@ unsafe extern "system" fn dock_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             let p = xy();
             with_dock(|d| {
                 d.mouse = Some(p);
-                if let Some(n) = d.hit(p.0, p.1) {
-                    d.drag = Some(Drag { id: d.items[n].id.clone(), start: p, active: false });
-                    SetCapture(h);
-                }
+                d.gap_press = d.on_gap(p.0, p.1);
             });
+            minis::mute();
+            let on = with_dock(|d| {
+                let n = d.hit(p.0, p.1)?;
+                d.drag = Some(Drag { id: d.items[n].id.clone(), start: p, active: false });
+                Some(())
+            });
+            if on.flatten().is_some() {
+                SetCapture(h);
+            }
         }
         WM_LBUTTONUP => {
             let p = xy();
             with_dock(|d| {
                 d.mouse = Some(p);
+                if std::mem::take(&mut d.gap_press) && d.on_gap(p.0, p.1) {
+                    d.push(Act::Desktop);
+                }
                 let id = d.drag.as_ref().map(|x| x.id.clone());
                 if !d.drag_end() {
                     // Como en un botón: solo cuenta si se suelta sobre el mismo icono.
@@ -443,6 +451,7 @@ unsafe extern "system" fn dock_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             let p = xy();
             let mut c = POINT::default();
             let _ = GetCursorPos(&mut c);
+            minis::mute();
             with_dock(|d| {
                 let a = match d.hit(p.0, p.1) {
                     Some(n) => Act::Menu(d.items[n].id.clone()),
@@ -498,8 +507,9 @@ unsafe extern "system" fn dock_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             }
             T_POLL => {
                 with_dock(|d| {
+                    d.poll_screens();
                     d.refresh();
-                    if !d.fullscreen && !d.busy {
+                    if !d.busy {
                         d.topmost();
                     }
                 });
@@ -509,8 +519,11 @@ unsafe extern "system" fn dock_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             }
             _ => {
                 with_dock(|d| {
-                    d.poll_edge();
-                    d.poll_leave();
+                    d.each(|d| {
+                        d.poll_cover();
+                        d.poll_edge();
+                        d.poll_leave();
+                    });
                     if d.cfg.hide_taskbar {
                         taskbar::keep_hidden();
                     }
@@ -519,6 +532,7 @@ unsafe extern "system" fn dock_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                         d.frame();
                     }
                 });
+                minis::tick();
             }
         },
         WM_TRASH => {
@@ -562,7 +576,7 @@ unsafe extern "system" fn dock_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         WM_APPBAR if w.0 as u32 == ABN_POSCHANGED => {
             with_dock(|d| {
                 if !d.cfg.hide_taskbar {
-                    d.place();
+                    d.bar_moved();
                 }
             });
         }
@@ -573,14 +587,19 @@ unsafe extern "system" fn dock_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 taskbar::restore();
             }
         }
+        WM_CLOSE if !main => {
+            let _ = PostMessageW(apps::hwnd(MAIN_HWND.load(Ordering::Relaxed)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
         WM_CLOSE => {
             with_dock(|d| {
                 d.unreserve();
                 d.cfg.save();
+                d.select(h);
+                d.close_others();
             });
             let _ = DestroyWindow(h);
         }
-        WM_DESTROY => PostQuitMessage(0),
+        WM_DESTROY if main => PostQuitMessage(0),
         _ if m == SHELLHOOK.load(Ordering::Relaxed) && m != 0 => match w.0 as u32 {
             0x8006 => {
                 with_dock(|d| d.flash(l.0));

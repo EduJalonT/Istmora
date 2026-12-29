@@ -28,7 +28,7 @@ const GROUPS: [&str; 3] = ["Aspecto", "Comportamiento", "Botones y sistema"];
 const HEAD: f32 = 32.0;
 const ROWS_Y: f32 = TOP + STYLES_H + 12.0;
 const COL_W: f32 = (W - 40.0) / 3.0;
-const PER_COL: usize = 11;
+const PER_COL: usize = 12;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum F {
@@ -43,7 +43,10 @@ enum F {
     Night,
     NightTheme,
     NightHours,
+    AllMonitors,
     Autohide,
+    Previews,
+    ShowDesktop,
     Minimized,
     Recents,
     Indicators,
@@ -88,14 +91,16 @@ const ROWS: &[(F, &str, Ctl)] = &[
     (F::NightTheme, "Estilo de noche", Ctl::Pick(&["Oscuro", "Brasa", "Lago nocturno"])),
     (F::NightHours, "Horario de noche", Ctl::Hours),
     (F::MatchIsland, "Isla con el mismo estilo", Ctl::Toggle),
+    (F::AllMonitors, "Dock en todos los monitores", Ctl::Toggle),
     // Comportamiento
     (F::HideTaskbar, "Ocultar la barra de tareas de Windows", Ctl::Toggle),
-    (F::Autohide, "Ocultar y mostrar automáticamente", Ctl::Toggle),
+    (F::Autohide, "Ocultar el dock", Ctl::Pick(&["Nunca", "Siempre", "Solo si lo tapan"])),
     (F::Minimized, "Ventanas minimizadas", Ctl::Pick(&["Agrupar desde 4", "Una por una", "En su app"])),
     (F::Recents, "Mostrar apps recientes", Ctl::Toggle),
     (F::Indicators, "Indicadores de apps abiertas", Ctl::Toggle),
     (F::Badges, "Globos de aviso en las apps", Ctl::Toggle),
     (F::Labels, "Mostrar el nombre al pasar el cursor", Ctl::Toggle),
+    (F::Previews, "Miniaturas de ventanas al pasar el cursor", Ctl::Toggle),
     (F::Bounce, "Animar apps al abrirse", Ctl::Toggle),
     (F::WinTab, "Win + Tab abre la vista de Istmora", Ctl::Toggle),
     (F::Island, "Isla", Ctl::Toggle),
@@ -107,6 +112,7 @@ const ROWS: &[(F, &str, Ctl)] = &[
     (F::TrayHidden, "Botón Iconos ocultos de la bandeja", Ctl::Toggle),
     (F::TrayShown, "Botón Apps visibles de la bandeja", Ctl::Toggle),
     (F::WinSettings, "Botón Configuración de Windows", Ctl::Toggle),
+    (F::ShowDesktop, "Clic junto al dock: ver el escritorio", Ctl::Toggle),
     (F::Startup, "Abrir al iniciar sesión", Ctl::Toggle),
     (F::AutoUpdate, "Buscar versiones nuevas automáticamente", Ctl::Toggle),
     (F::Update, "", Ctl::Button("")),
@@ -151,7 +157,11 @@ fn get(c: &Config, f: F) -> f32 {
         F::Night => [Night::Off, Night::Sunset, Night::Hours].iter().position(|p| *p == c.night).unwrap() as f32,
         F::NightTheme => NIGHT_THEMES.iter().position(|p| *p == c.night_theme).unwrap_or(0) as f32,
         F::NightHours => 0.0,
-        F::Autohide => b(c.autohide),
+        F::Autohide if c.autohide => 1.0,
+        F::Autohide => 2.0 * b(c.smart_hide),
+        F::AllMonitors => b(c.all_monitors),
+        F::Previews => b(c.previews),
+        F::ShowDesktop => b(c.show_desktop),
         F::Minimized if c.minimize_to_icon => 2.0,
         F::Minimized => b(!c.group_minimized),
         F::Recents => b(c.show_recents),
@@ -189,7 +199,13 @@ fn set(c: &mut Config, f: F, v: f32) {
         F::Night => c.night = [Night::Off, Night::Sunset, Night::Hours][(v as usize).min(2)],
         F::NightTheme => c.night_theme = NIGHT_THEMES[(v as usize).min(2)],
         F::NightHours => {}
-        F::Autohide => c.autohide = b,
+        F::Autohide => {
+            c.autohide = v == 1.0;
+            c.smart_hide = v > 1.5;
+        }
+        F::AllMonitors => c.all_monitors = b,
+        F::Previews => c.previews = b,
+        F::ShowDesktop => c.show_desktop = b,
         F::Minimized => {
             c.minimize_to_icon = v > 1.5;
             c.group_minimized = v < 0.5;
@@ -216,7 +232,7 @@ fn set(c: &mut Config, f: F, v: f32) {
 
 /// Cambios que mueven la ventana, la reserva de pantalla o la barra de Windows.
 fn heavy(f: F) -> bool {
-    matches!(f, F::Position | F::Size | F::Magnified | F::Autohide | F::HideTaskbar)
+    matches!(f, F::Position | F::Size | F::Magnified | F::Autohide | F::HideTaskbar | F::AllMonitors)
 }
 
 // ------------------------------------------------ inicio con Windows
@@ -467,7 +483,9 @@ fn paint() {
             }
             let off = (*f == F::Magnified && !cfg.magnify) || (matches!(f, F::IslandSettings | F::MatchIsland) && !cfg.island)
                 || (*f == F::NightTheme && cfg.night == Night::Off)
-                || (*f == F::NightHours && cfg.night != Night::Hours);
+                || (*f == F::NightHours && cfg.night != Night::Hours)
+                // Escondido, el hueco es de la ventana que haya debajo.
+                || (*f == F::ShowDesktop && cfg.hides());
             let a = if off { 0.35 } else { 1.0 };
             c.text(label, r(x + 14.0, y, 280.0, ROW), 13.5, false, Align::Left, rgba(fg, a));
             let q = ctl_rect(n);

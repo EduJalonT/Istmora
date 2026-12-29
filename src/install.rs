@@ -234,7 +234,7 @@ fn clean(dir: &Path, data: bool) {
         for f in ["istmora.json", "istmora.json.bak"] {
             let _ = std::fs::remove_file(dir.join(f));
         }
-        for d in ["pins", "isla"] {
+        for d in ["pins", "iconos", "isla"] {
             let _ = std::fs::remove_dir_all(dir.join(d));
         }
     }

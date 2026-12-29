@@ -126,6 +126,18 @@ pub fn windows_elsewhere() -> Vec<isize> {
     all.into_iter().map(|h| h.0 as isize).collect()
 }
 
+/// Lo que ocupa en pantalla una ventana, sin su sombra. Nada si está minimizada u oculta.
+pub fn visible_rect(h: isize) -> Option<RECT> {
+    let (h, mut q) = (hwnd(h), RECT::default());
+    unsafe {
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || cloaked(h) != 0 {
+            return None;
+        }
+        DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut q as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).ok()?;
+    }
+    Some(q)
+}
+
 unsafe fn cloaked(h: HWND) -> u32 {
     let mut c = 0u32;
     let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut c as *mut _ as *mut _, 4);

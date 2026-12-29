@@ -1,5 +1,6 @@
 //! Configuración persistente (istmora.json, junto al ejecutable).
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -155,6 +156,16 @@ pub struct Config {
     /// La isla lleva el mismo estilo que el dock.
     pub match_island: bool,
     pub autohide: bool,
+    /// Se oculta solo mientras una ventana ocupa su sitio.
+    pub smart_hide: bool,
+    /// El dock también en los demás monitores.
+    pub all_monitors: bool,
+    /// Miniaturas de las ventanas al dejar el cursor sobre una app.
+    pub previews: bool,
+    /// Un clic en el hueco junto al dock muestra el escritorio.
+    pub show_desktop: bool,
+    /// Iconos elegidos a mano: identificador de la app y archivo dentro de `iconos`.
+    pub custom_icons: BTreeMap<String, String>,
     pub minimize_to_icon: bool,
     /// Con cuatro o más ventanas minimizadas, un solo icono con contador.
     pub group_minimized: bool,
@@ -209,6 +220,11 @@ impl Default for Config {
             tiles: Tiles::Square,
             match_island: true,
             autohide: false,
+            smart_hide: false,
+            all_monitors: true,
+            previews: true,
+            show_desktop: true,
+            custom_icons: BTreeMap::new(),
             minimize_to_icon: false,
             group_minimized: true,
             show_recents: true,
@@ -241,12 +257,22 @@ pub fn base_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Copias de los iconos elegidos a mano.
+pub fn icons_dir() -> PathBuf {
+    base_dir().join("iconos")
+}
+
 /// La versión anterior de la app se llamaba de otra forma: su archivo pasa a tener el nombre nuevo.
 const OLD_FILE: &str = "mue\u{6c}le.json";
 
 impl Config {
     fn path() -> PathBuf {
         base_dir().join("istmora.json")
+    }
+
+    /// El dock puede esconderse: no reserva sitio en la pantalla.
+    pub fn hides(&self) -> bool {
+        self.autohide || self.smart_hide
     }
 
     /// El estilo que toca ahora: el de día o el de noche.

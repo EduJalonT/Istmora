@@ -1,4 +1,5 @@
-//! Panel del grupo de ventanas minimizadas: la miniatura de cada una, con su X.
+//! Panel con la miniatura de cada ventana y su X: el del grupo de minimizadas, que se abre con
+//! un clic, y el de una app al dejar el cursor sobre su icono.
 //! No es una ventana en capas, como las carpetas: DWM no dibuja miniaturas en ellas.
 use crate::apps::{self, hwnd};
 use crate::config::Pos;
@@ -22,7 +23,12 @@ const CARD: (f32, f32) = (212.0, 166.0);
 /// Nombre y X, encima de la miniatura.
 const HEAD: f32 = 32.0;
 
-/// Una ventana minimizada, con su icono.
+/// Cuánto se espera con el cursor quieto en una app, al pasar a otra y al salir.
+const WAIT_OPEN: u128 = 450;
+const WAIT_SWITCH: u128 = 180;
+const WAIT_CLOSE: u128 = 300;
+
+/// Una ventana, con su icono.
 pub type Mini = (isize, String, Option<Rc<Image>>);
 
 struct Card {
@@ -36,6 +42,9 @@ struct Card {
 }
 
 struct Panel {
+    /// La app que se enseña al pasar el cursor; `None`, el grupo de minimizadas.
+    of: Option<String>,
+    title: String,
     hwnd: HWND,
     canvas: Canvas,
     cards: Vec<Card>,
@@ -51,6 +60,10 @@ struct Panel {
 thread_local! {
     static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
     static CLOSED: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Lo que hay bajo el cursor y desde cuándo.
+    static OVER: RefCell<(Option<String>, Option<Instant>)> = const { RefCell::new((None, None)) };
+    /// Tras pulsar un icono no se enseñan sus miniaturas hasta salir de él.
+    static MUTED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 fn with<T>(f: impl FnOnce(&mut Panel) -> T) -> Option<T> {
@@ -59,6 +72,87 @@ fn with<T>(f: impl FnOnce(&mut Panel) -> T) -> Option<T> {
 
 pub fn is_open() -> bool {
     with(|_| ()).is_some()
+}
+
+/// ¿Es este el elemento del dock cuyo panel está abierto?
+pub fn shows(id: &str) -> bool {
+    with(|p| p.of.as_deref().unwrap_or("mingroup") == id) == Some(true)
+}
+
+/// Se pulsó en el dock: fuera las miniaturas de paso.
+pub fn mute() {
+    let id = with_dock(|d| d.mouse.and_then(|(x, y)| d.hit(x, y)).map(|n| d.items[n].id.clone())).flatten();
+    MUTED.with(|m| *m.borrow_mut() = id);
+    if with(|p| p.of.is_some()) == Some(true) {
+        close();
+    }
+}
+
+fn cursor_inside() -> bool {
+    if cfg!(feature = "sim") {
+        return with(|p| p.mouse.0 >= 0.0) == Some(true);
+    }
+    let Some(h) = with(|p| p.hwnd) else { return false };
+    let (mut p, mut q) = (POINT::default(), RECT::default());
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+        let _ = GetWindowRect(h, &mut q);
+    }
+    p.x >= q.left - 6 && p.x < q.right + 6 && p.y >= q.top - 6 && p.y < q.bottom + 6
+}
+
+/// Diez veces por segundo: abre, cambia o cierra las miniaturas según dónde esté el cursor.
+pub fn tick() {
+    let now = with(|p| p.of.clone());
+    if now == Some(None) {
+        return; // el grupo de minimizadas, abierto con un clic
+    }
+    let open = now.flatten();
+    let Some(want) = with_dock(|d| d.preview_target()) else { return };
+    let muted = MUTED.with(|m| {
+        let mut m = m.borrow_mut();
+        if *m != want {
+            *m = None;
+        }
+        m.is_some()
+    });
+    if muted {
+        return;
+    }
+    let inside = open.is_some() && want.is_none() && cursor_inside();
+    let waited = OVER.with(|o| {
+        let mut o = o.borrow_mut();
+        if o.0 != want || o.1.is_none() || inside {
+            *o = (want.clone(), Some(Instant::now()));
+        }
+        o.1.map_or(0, |t| t.elapsed().as_millis())
+    });
+    match (open, want) {
+        (Some(o), Some(w)) if o == w => {}
+        (Some(_), None) if waited >= WAIT_CLOSE => close(),
+        (Some(_), Some(w)) if waited >= WAIT_SWITCH => show(w),
+        (None, Some(w)) if waited >= WAIT_OPEN => show(w),
+        _ => {}
+    }
+}
+
+/// Las miniaturas de una app, sobre su icono. Si ya hay unas abiertas, las cambia.
+fn show(id: String) {
+    let Some((at, side, scale, mon, dark)) = with_dock(|d| (d.anchor(&id), d.cfg.position, d.scale, d.mon, d.dark)) else { return };
+    let of = Some(id);
+    let reused = with(|p| {
+        p.of = of.clone();
+        (p.at, p.side, p.mon, p.dark) = (at, side, mon, dark);
+        (p.mouse, p.press) = ((-1.0, -1.0), None);
+        p.canvas.resize(8, 8, scale);
+    });
+    if reused.is_some() {
+        update();
+        // Quita la etiqueta con el nombre, que quedaría encima.
+        with_dock(|d| d.dirty = true);
+    } else {
+        open(of, at, side, scale, mon, dark);
+    }
 }
 
 /// Columnas, tamaño del panel y escala de las tarjetas para `n` ventanas en `max`.
@@ -85,20 +179,28 @@ fn grid(n: usize, max: (f32, f32)) -> (usize, (f32, f32), f32) {
 }
 
 pub fn toggle(at: POINT, side: Pos, scale: f32, mon: RECT, dark: bool) {
-    if is_open() {
-        return close();
+    match with(|p| p.of.is_none()) {
+        Some(true) => return close(),
+        Some(false) => close(),
+        None => {}
     }
     // Al pulsar otra vez el icono, perder el foco ya lo cerró: no hay que reabrirlo.
     if CLOSED.get().is_some_and(|t| t.elapsed().as_millis() < 350) {
         return;
     }
+    open(None, at, side, scale, mon, dark);
+}
+
+fn open(of: Option<String>, at: POINT, side: Pos, scale: f32, mon: RECT, dark: bool) {
     let Ok(mut canvas) = Canvas::new() else { return };
     canvas.resize(8, 8, scale);
+    let click = of.is_none();
     unsafe {
         let Ok(h) = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            // Las de paso no quitan el foco a la ventana en la que se está.
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if click { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE },
             CLASS,
-            w!("Ventanas minimizadas"),
+            if click { w!("Ventanas minimizadas") } else { w!("Ventanas de la app") },
             WS_POPUP,
             at.x,
             at.y,
@@ -116,33 +218,59 @@ pub fn toggle(at: POINT, side: Pos, scale: f32, mon: RECT, dark: bool) {
         };
         set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
         set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark as i32);
-        let p = Panel { hwnd: h, canvas, cards: vec![], at, side, mon, dark, mouse: (-1.0, -1.0), press: None };
+        let p = Panel { of, title: String::new(), hwnd: h, canvas, cards: vec![], at, side, mon, dark, mouse: (-1.0, -1.0), press: None };
         PANEL.with(|s| *s.borrow_mut() = Some(p));
         update();
-        let _ = ShowWindow(h, SW_SHOW);
-        let _ = SetForegroundWindow(h);
+        // Sin ventanas que enseñar ya se ha cerrado.
+        if !is_open() {
+            return;
+        }
+        if click {
+            let _ = ShowWindow(h, SW_SHOW);
+            let _ = SetForegroundWindow(h);
+        } else {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
         SetTimer(h, 1, 150, None);
     }
+    // La etiqueta con el nombre deja sitio al panel.
+    with_dock(|d| d.dirty = true);
 }
 
 pub fn close() {
     let p = PANEL.with(|p| p.try_borrow_mut().ok().and_then(|mut p| p.take()));
     if let Some(mut p) = p {
         p.clear();
-        CLOSED.set(Some(Instant::now()));
+        if p.of.is_none() {
+            CLOSED.set(Some(Instant::now()));
+        }
         unsafe {
             let _ = DestroyWindow(p.hwnd);
         }
+        with_dock(|d| d.dirty = true);
     }
 }
 
 /// Pone al día las tarjetas con lo que sabe el dock. Sin ventanas, se cierra.
 fn update() {
-    let Some(list) = with_dock(|d| d.minis()) else { return };
+    let Some(of) = with(|p| p.of.clone()) else { return };
+    let read = with_dock(|d| match &of {
+        None => (d.minis(), None),
+        Some(id) => (d.previews(id), d.item(id).map(|i| i.name.clone())),
+    });
+    let Some((list, name)) = read else { return };
     if list.is_empty() {
         return close();
     }
-    let moved = with(|p| p.update(list)).flatten();
+    let title = name.unwrap_or_else(|| match list.len() {
+        1 => "1 ventana minimizada".into(),
+        n => format!("{n} ventanas minimizadas"),
+    });
+    let moved = with(|p| {
+        p.title = title;
+        p.update(list)
+    })
+    .flatten();
     if let Some((h, q)) = moved {
         // Fuera del préstamo: mover la ventana le envía mensajes a ella misma.
         unsafe {
@@ -272,9 +400,7 @@ impl Panel {
         let w = self.canvas.w as f32 / self.canvas.scale;
         let c = &mut self.canvas;
         c.begin(rgba(bg, 1.0));
-        let n = self.cards.len();
-        let title = if n == 1 { "1 ventana minimizada".into() } else { format!("{n} ventanas minimizadas") };
-        c.text(&title, r(PAD + 6.0, 4.0, w - 2.0 * PAD - 12.0, TITLE - 8.0), 13.5, true, Align::Left, rgba(fg, 1.0));
+        c.text(&self.title, r(PAD + 6.0, 4.0, w - 2.0 * PAD - 12.0, TITLE - 8.0), 13.5, true, Align::Left, rgba(fg, 1.0));
         for (n, d) in self.cards.iter().enumerate() {
             let q = d.at;
             let hot = hit.is_some_and(|h| h.0 == n);
@@ -331,6 +457,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                 let mut swap = None;
                 if let Some((held, from, on)) = &mut p.press {
                     *on |= (q.0 - from.0).abs().max((q.1 - from.1).abs()) > 6.0;
+                    *on &= p.of.is_none();
                     if *on {
                         let held = *held;
                         swap = p.hit().map(|(n, _)| (held, p.cards[n].hwnd)).filter(|(a, b)| a != b);
@@ -381,7 +508,8 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             with(|p| p.press = None);
         }
         WM_KEYDOWN if w.0 == VK_ESCAPE.0 as usize => close(),
-        WM_ACTIVATE if w.0 & 0xFFFF == WA_INACTIVE as usize => {
+        WM_MOUSEACTIVATE if with(|p| p.of.is_some()) == Some(true) => return LRESULT(MA_NOACTIVATE as isize),
+        WM_ACTIVATE if w.0 & 0xFFFF == WA_INACTIVE as usize && with(|p| p.of.is_none()) == Some(true) => {
             let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         WM_CLOSE => {

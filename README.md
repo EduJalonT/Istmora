@@ -90,6 +90,9 @@ Con el tamaño por defecto (30) ocupa lo mismo que la barra de Windows 11.
 | Mostrar en el Explorador | Win + clic |
 | Abrir o cerrar los widgets de Windows | Botón Widgets, que se puede quitar en los ajustes |
 | Ver todas las ventanas y escritorios | Botón Vista de tareas. Clic derecho: anterior, siguiente, nuevo o la vista de Windows |
+| Ver las ventanas de una app | Dejar el cursor sobre su icono. Clic en una miniatura para ir a ella, la X o clic central para cerrarla |
+| Mostrar el escritorio | Clic en el hueco libre junto al dock; otro clic devuelve las ventanas |
+| Cambiar el icono de una app | Clic derecho → Cambiar icono… (PNG, ICO o JPG) |
 | Recuperar una ventana minimizada | Clic en su miniatura, junto a la Papelera |
 | Apps visibles de la bandeja | Botón con forma de lista, junto a la flecha. Son las que Windows deja junto al reloj, y se puede quitar en los ajustes |
 | Iconos ocultos de la bandeja | Flecha del módulo derecho. En las dos listas, elegir una app equivale a su clic derecho nativo |
@@ -101,6 +104,14 @@ Con el tamaño por defecto (30) ocupa lo mismo que la barra de Windows 11.
 | Ajustes, isla, Wi-Fi, notificaciones, salir | Clic derecho en el fondo o en el botón de ajustes |
 | Navegar con teclado | Win + F3, flechas, Intro, Arriba para el menú, Esc |
 | Cerrar la app activa | Win + Mayús + Q |
+
+### Ocultar el dock
+
+En los ajustes, «Ocultar el dock» tiene tres opciones: **Nunca**, **Siempre** (aparece al llevar el cursor al borde) y **Solo si lo tapan** (se esconde cuando una ventana ocupa su sitio). Con las dos últimas el dock no reserva espacio, así que las ventanas maximizadas usan toda la pantalla y el clic en el hueco para mostrar el escritorio no actúa.
+
+### Varios monitores
+
+Hay un dock en cada monitor, todos con las mismas apps y ventanas. Con «Dock en todos los monitores» apagado, solo sale en el principal. La isla aparece siempre en el principal.
 
 ### Vista de tareas
 

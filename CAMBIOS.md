@@ -1,5 +1,13 @@
 # Cambios
 
+## 0.8.0
+
+- **Miniaturas al pasar el cursor:** deja el cursor sobre una app y verás sus ventanas. Clic para ir a una, la X para cerrarla.
+- **Ocultar solo si lo tapan:** el dock se esconde cuando una ventana ocupa su sitio y vuelve al quedar libre.
+- **Iconos a tu gusto:** clic derecho en una app → «Cambiar icono…», con un PNG o un ICO. Se puede restaurar el original.
+- **Mostrar escritorio:** clic en el hueco libre junto al dock, y otro para volver.
+- **Varios monitores:** un dock en cada uno. La isla sigue en el principal.
+
 ## 0.7.0
 
 **Dock**

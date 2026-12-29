@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "isla"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "serde",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "istmora"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "isla",
  "serde",

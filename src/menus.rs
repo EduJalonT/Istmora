@@ -14,6 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Win + W: Windows no ofrece otra forma de abrir su panel de widgets.
 const WIDGETS: &[VIRTUAL_KEY] = &[VK_LWIN, VK_W];
+/// Win + D: muestra el escritorio, y otra vez devuelve las ventanas a su sitio.
+const DESKTOP: &[VIRTUAL_KEY] = &[VK_LWIN, VK_D];
 
 #[derive(Clone)]
 enum Do {
@@ -46,6 +48,9 @@ enum Do {
     TaskView,
     Update,
     Tray(tray::Entry),
+    Desktop,
+    SetIcon,
+    ResetIcon,
     Exit,
 }
 
@@ -189,6 +194,7 @@ pub fn run(a: Act) {
             settings::refresh();
         }
         Act::Drop(hint, files) => dropped(hint, files),
+        Act::Desktop => show_desktop(),
         Act::QuitForeground => {
             let wins = with_dock(|d| {
                 d.refresh();
@@ -209,6 +215,51 @@ fn path_of(it: &Item) -> Option<String> {
         Kind::App(p) if !p.target.starts_with("shell:") => Some(p.target.clone()),
         Kind::Folder(p) | Kind::File(p) => Some(p.clone()),
         _ => None,
+    }
+}
+
+fn show_desktop() {
+    if cfg!(feature = "sim") {
+        // En las pruebas no se tocan las ventanas de nadie.
+        let _ = std::fs::write(base_dir().join("escritorio.txt"), "1");
+    } else if !vista::is_open() {
+        apps::chord(DESKTOP);
+    }
+}
+
+/// Copia la imagen elegida, para que el icono siga aunque se borre la original.
+fn set_icon(id: &str, file: &str) -> Option<()> {
+    let from = std::path::Path::new(file);
+    crate::gfx::Image::from_file(from)?;
+    std::fs::create_dir_all(icons_dir()).ok()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    let name = format!("{now}.{}", from.extension()?.to_string_lossy().to_lowercase());
+    std::fs::copy(from, icons_dir().join(&name)).ok()?;
+    reset_icon(id);
+    with_dock(|d| {
+        d.cfg.custom_icons.insert(id.into(), name);
+        d.cfg.save();
+    });
+    Some(())
+}
+
+fn reset_icon(id: &str) {
+    let old = with_dock(|d| {
+        let old = d.cfg.custom_icons.remove(id);
+        d.cfg.save();
+        d.dirty = true;
+        old
+    });
+    if let Some(name) = old.flatten().as_deref().and_then(|n| std::path::Path::new(n).file_name()) {
+        let _ = std::fs::remove_file(icons_dir().join(name));
+    }
+}
+
+/// Las opciones de icono de una app.
+fn icon_items(m: &mut Vec<M>, id: &str) {
+    m.push(i("Cambiar icono…", Do::SetIcon));
+    if with_dock(|d| d.cfg.custom_icons.contains_key(id)) == Some(true) {
+        m.push(i("Restaurar icono original", Do::ResetIcon));
     }
 }
 
@@ -365,6 +416,7 @@ fn item_menu(id: &str) {
                 m.push(if visible { i("Minimizar", Do::HideApp) } else { i("Restaurar", Do::ShowApp) });
                 m.push(i("Cerrar ventanas", Do::Quit));
             }
+            icon_items(&mut m, id);
             if it.pin.is_some() {
                 m.push(i("Desanclar de la barra", Do::Unpin));
             }
@@ -376,6 +428,7 @@ fn item_menu(id: &str) {
             } else {
                 i("Anclar a la barra", Do::Pin)
             });
+            icon_items(&mut m, id);
             if path_of(&it).is_some() {
                 m.push(i("Mostrar en el Explorador", Do::Reveal));
             }
@@ -433,6 +486,7 @@ fn item_menu(id: &str) {
             m.push(i("Quitar de la barra", Do::Cfg(|c| c.task_view = false, false)));
         }
         Kind::Start => {
+            icon_items(&mut m, id);
             m.push(i("Desanclar de la barra", Do::Unpin));
         }
         Kind::WinSettings => {
@@ -487,7 +541,14 @@ fn dock_menu(at: POINT) {
         add.push(i("Apps visibles de la bandeja", Do::Cfg(|c| c.tray_shown = true, false)));
     }
     let mut m = vec![
-        M::I("Ocultar automáticamente".into(), c.autohide, Do::Cfg(|c| c.autohide = !c.autohide, true)),
+        M::Sub(
+            "Ocultar el dock",
+            vec![
+                M::I("Nunca".into(), !c.hides(), Do::Cfg(|c| (c.autohide, c.smart_hide) = (false, false), true)),
+                M::I("Siempre".into(), c.autohide, Do::Cfg(|c| (c.autohide, c.smart_hide) = (true, false), true)),
+                M::I("Solo si lo tapan".into(), c.smart_hide, Do::Cfg(|c| (c.autohide, c.smart_hide) = (false, true), true)),
+            ],
+        ),
         M::I("Ampliación".into(), c.magnify, Do::Cfg(|c| c.magnify = !c.magnify, false)),
         M::Sub(
             "Posición en pantalla",
@@ -519,6 +580,7 @@ fn dock_menu(at: POINT) {
         ),
         M::Sub("Añadir a la barra", add),
         M::Sep,
+        i("Mostrar escritorio", Do::Desktop),
         i("Wi-Fi, sonido y batería", Do::Chord(&[VK_LWIN, VK_A])),
         i("Notificaciones", Do::Chord(&[VK_LWIN, VK_N])),
         i("Administrador de tareas", Do::TaskMgr),
@@ -607,6 +669,17 @@ fn exec(d: Do, it: Option<&Item>) {
                 CoUninitialize();
             });
         }
+        Do::Desktop => show_desktop(),
+        Do::SetIcon => {
+            if let Some(p) = pick(Pick::Image) {
+                if set_icon(&id, &p).is_none() {
+                    unsafe {
+                        MessageBoxW(None, w!("No se pudo usar esa imagen. Prueba con un archivo PNG o ICO."), w!("Istmora"), MB_ICONWARNING);
+                    }
+                }
+            }
+        }
+        Do::ResetIcon => reset_icon(&id),
         Do::Settings => settings::open(),
         Do::Cfg(f, full) => {
             with_dock(|d| {
@@ -671,6 +744,7 @@ enum Pick {
     App,
     File,
     Folder,
+    Image,
 }
 
 fn pick(what: Pick) -> Option<String> {
@@ -679,6 +753,10 @@ fn pick(what: Pick) -> Option<String> {
         // No seguir accesos directos: conservan argumentos e icono.
         let o = dlg.GetOptions().ok()? | FOS_NODEREFERENCELINKS | FOS_FORCEFILESYSTEM;
         dlg.SetOptions(if what == Pick::Folder { o | FOS_PICKFOLDERS } else { o }).ok()?;
+        if what == Pick::Image {
+            use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+            let _ = dlg.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Imágenes"), pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.webp") }]);
+        }
         if what == Pick::App {
             if let Ok(d) = SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_CommonPrograms, KF_FLAG_DEFAULT, None) {
                 let _ = dlg.SetDefaultFolder(&d);

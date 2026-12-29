@@ -10,9 +10,17 @@ use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::*;
 
 #[implement(IDropTarget)]
-#[derive(Default)]
 pub struct Target {
+    /// El dock de qué monitor.
+    hwnd: HWND,
     files: RefCell<Vec<String>>,
+}
+
+pub fn register(hwnd: HWND) {
+    let t: IDropTarget = Target { hwnd, files: RefCell::default() }.into();
+    unsafe {
+        let _ = RegisterDragDrop(hwnd, &t);
+    }
 }
 
 unsafe fn files_of(o: &IDataObject) -> Vec<String> {
@@ -41,6 +49,9 @@ unsafe fn files_of(o: &IDataObject) -> Vec<String> {
 impl Target_Impl {
     fn over(&self, pt: &POINTL, allowed: DROPEFFECT) -> DROPEFFECT {
         with_dock(|d| {
+            if !d.select(self.hwnd) {
+                return DROPEFFECT_NONE;
+            }
             let (x, y) = ((pt.x - d.origin.0) as f32 / d.scale, (pt.y - d.origin.1) as f32 / d.scale);
             d.mouse = Some((x, y));
             d.dropping = true;
@@ -62,6 +73,7 @@ impl Target_Impl {
 
     fn clear(&self) {
         with_dock(|d| {
+            d.select(self.hwnd);
             d.drop = DropHint::None;
             d.dropping = false;
             d.mouse = None;

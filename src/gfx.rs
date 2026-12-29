@@ -9,6 +9,8 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -543,6 +545,39 @@ impl Image {
             let _ = DeleteObject(ii.hbmMask);
             let _ = DestroyIcon(h[0]);
             im
+        }
+    }
+
+    /// Una imagen del disco (PNG, ICO, JPG…), para los iconos elegidos a mano.
+    pub fn from_file(path: &std::path::Path) -> Option<Image> {
+        unsafe {
+            let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let d = f
+                .CreateDecoderFromFilename(&HSTRING::from(path.as_os_str()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)
+                .ok()?;
+            // Un .ico trae varios tamaños: el mayor.
+            let size = |s: &IWICBitmapSource| {
+                let (mut w, mut h) = (0, 0);
+                s.GetSize(&mut w, &mut h).ok().filter(|_| w > 0 && h > 0).map(|_| (w, h))
+            };
+            let mut best: Option<(IWICBitmapSource, (u32, u32))> = None;
+            for n in 0..d.GetFrameCount().ok()? {
+                let Some(s) = d.GetFrame(n).ok().and_then(|q| q.cast::<IWICBitmapSource>().ok()) else { continue };
+                let Some(z) = size(&s) else { continue };
+                if best.as_ref().map_or(true, |b| z.0 > b.1 .0) {
+                    best = Some((s, z));
+                }
+            }
+            let (src, (w, h)) = best?;
+            let k = (256.0 / w.max(h) as f32).min(1.0);
+            let (w, h) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
+            let c = f.CreateFormatConverter().ok()?;
+            c.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+            let s = f.CreateBitmapScaler().ok()?;
+            s.Initialize(&c, w, h, WICBitmapInterpolationModeFant).ok()?;
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            s.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+            Image::new(w, h, px, true)
         }
     }
 

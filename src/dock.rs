@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -106,7 +106,172 @@ pub enum DropHint {
     AddFolder,
 }
 
+/// Un monitor: su sitio en píxeles y su escala.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Screen {
+    rect: RECT,
+    scale: f32,
+}
+
+/// Lo que tiene cada monitor por separado; lo demás es común. Lo del activo (el último que
+/// recibió el ratón) está en `Dock`, y lo de los otros espera aquí.
+struct View {
+    hwnd: HWND,
+    canvas: Canvas,
+    scale: f32,
+    mon: RECT,
+    win: (f32, f32),
+    origin: (i32, i32),
+    edge_off: i32,
+    appbar: bool,
+    bar: RECT,
+    mouse: Option<(f32, f32)>,
+    drag: Option<Drag>,
+    drop: DropHint,
+    dropping: bool,
+    kbd: Option<usize>,
+    t: f32,
+    shown: f32,
+    fullscreen: bool,
+    covered: bool,
+    redraw: bool,
+    focus: f32,
+    glass: Option<isla::glass::Glass>,
+}
+
+impl View {
+    /// Abre la ventana del dock de otro monitor.
+    fn open() -> windows::core::Result<View> {
+        let canvas = Canvas::new()?;
+        let hwnd = window(crate::DOCK_CLASS_2)?;
+        crate::drop::register(hwnd);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        Ok(View {
+            hwnd,
+            canvas,
+            scale: 1.0,
+            mon: RECT::default(),
+            win: (0.0, 0.0),
+            origin: (0, 0),
+            edge_off: 0,
+            appbar: false,
+            bar: RECT::default(),
+            mouse: None,
+            drag: None,
+            drop: DropHint::None,
+            dropping: false,
+            kbd: None,
+            t: 0.0,
+            shown: 0.0,
+            fullscreen: false,
+            covered: false,
+            redraw: true,
+            focus: 0.0,
+            glass: isla::glass::Glass::new().ok(),
+        })
+    }
+
+    fn close(self) {
+        if self.appbar {
+            remove_bar(self.hwnd);
+        }
+        unsafe {
+            let _ = windows::Win32::System::Ole::RevokeDragDrop(self.hwnd);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// La ventana de un dock, todavía sin sitio.
+pub fn window(class: windows::core::PCWSTR) -> windows::core::Result<HWND> {
+    unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            class,
+            windows::core::w!("Istmora"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            crate::instance(),
+            None,
+        )
+    }
+}
+
+fn remove_bar(h: HWND) {
+    let mut d = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: h, ..Default::default() };
+    crate::tray::appbar(ABM_REMOVE, &mut d);
+}
+
+/// Solo en las pruebas: `monitores.txt`, con un rectángulo por línea, hace de varios monitores.
+fn fake_screens() -> Option<Vec<RECT>> {
+    if !cfg!(feature = "sim") {
+        return None;
+    }
+    let s = std::fs::read_to_string(base_dir().join("monitores.txt")).ok()?;
+    let one = |l: &str| {
+        let v: Vec<i32> = l.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+        (v.len() == 4).then(|| RECT { left: v[0], top: v[1], right: v[2], bottom: v[3] })
+    };
+    Some(s.lines().filter_map(one).collect())
+}
+
+/// Los monitores, con el principal delante y los demás de izquierda a derecha.
+fn screens(all: bool) -> Vec<Screen> {
+    unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
+        (*(l.0 as *mut Vec<HMONITOR>)).push(m);
+        TRUE
+    }
+    let read = |m: HMONITOR| unsafe {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(m, &mut mi).as_bool() {
+            return None;
+        }
+        let (mut dx, mut dy) = (0, 0);
+        use windows::Win32::UI::HiDpi::*;
+        let scale = match GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) {
+            Ok(_) => dx as f32 / 96.0,
+            Err(_) => GetDpiForSystem() as f32 / 96.0,
+        };
+        Some((mi.dwFlags & 1 != 0, Screen { rect: mi.rcMonitor, scale }))
+    };
+    let main = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    let mut v: Vec<HMONITOR> = vec![];
+    if all {
+        unsafe {
+            let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut v as *mut _ as isize));
+        }
+    }
+    if !v.contains(&main) {
+        v.push(main);
+    }
+    let mut v: Vec<(bool, Screen)> = v.into_iter().filter_map(read).collect();
+    if let (Some(f), Some((_, s))) = (fake_screens(), v.first().copied()) {
+        v = f.into_iter().enumerate().map(|(n, rect)| (n == 0, Screen { rect, ..s })).collect();
+        v.truncate(if all { v.len() } else { 1 });
+    }
+    order(v)
+}
+
+fn order(mut v: Vec<(bool, Screen)>) -> Vec<Screen> {
+    v.sort_by_key(|(main, s)| (!main, s.rect.left, s.rect.top));
+    v.into_iter().map(|s| s.1).collect()
+}
+
+fn overlap(a: &RECT, b: &RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
 pub struct Dock {
+    /// Los monitores que no son el activo.
+    others: Vec<View>,
+    screens: Vec<Screen>,
     pub hwnd: HWND,
     pub cfg: Config,
     pub canvas: Canvas,
@@ -123,6 +288,16 @@ pub struct Dock {
     pub origin: (i32, i32),
     edge_off: i32,
     appbar: bool,
+    /// Lo que reserva del borde de la pantalla.
+    bar: RECT,
+    /// Una ventana ocupa el sitio del dock.
+    covered: bool,
+    /// Hay que redibujar este monitor; `dirty` es para todos.
+    pub redraw: bool,
+    /// Último punto del cursor a lo largo del dock.
+    focus: f32,
+    /// Se pulsó en el hueco junto al dock.
+    pub gap_press: bool,
     pub mouse: Option<(f32, f32)>,
     pub drag: Option<Drag>,
     pub drop: DropHint,
@@ -150,6 +325,13 @@ impl Dock {
     pub fn new(hwnd: HWND, cfg: Config) -> windows::core::Result<Dock> {
         let style = style::of(&cfg, true, true);
         Ok(Dock {
+            others: vec![],
+            screens: vec![],
+            bar: RECT::default(),
+            covered: false,
+            redraw: true,
+            focus: 0.0,
+            gap_press: false,
             hwnd,
             cfg,
             style,
@@ -194,26 +376,90 @@ impl Dock {
         }
     }
 
+    // ------------------------------------------------------ monitores
+
+    fn swap(&mut self, n: usize) {
+        let o = &mut self.others[n];
+        macro_rules! swap {
+            ($($f:ident)*) => { $(std::mem::swap(&mut self.$f, &mut o.$f);)* };
+        }
+        swap!(hwnd canvas scale mon win origin edge_off appbar bar mouse drag drop dropping kbd t shown fullscreen covered redraw focus glass);
+    }
+
+    /// Hace algo en cada monitor, empezando por el activo.
+    pub fn each(&mut self, mut f: impl FnMut(&mut Dock)) {
+        f(self);
+        for n in 0..self.others.len() {
+            self.swap(n);
+            f(self);
+            self.swap(n);
+        }
+    }
+
+    /// Pasa al dock de esa ventana. Con un menú abierto no se cambia: `false`.
+    pub fn select(&mut self, h: HWND) -> bool {
+        if self.hwnd == h {
+            return true;
+        }
+        match self.others.iter().position(|o| o.hwnd == h) {
+            Some(n) if !self.busy => {
+                self.swap(n);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn own(&self, h: HWND) -> bool {
+        self.hwnd == h || self.others.iter().any(|o| o.hwnd == h)
+    }
+
+    /// Un dock por monitor, y cada uno con su sitio.
+    fn sync_views(&mut self) {
+        self.screens = screens(self.cfg.all_monitors);
+        self.select(hwnd(crate::MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed)));
+        let want = self.screens.len().saturating_sub(1);
+        while self.others.len() > want {
+            self.others.pop().unwrap().close();
+        }
+        while self.others.len() < want {
+            match View::open() {
+                Ok(v) => self.others.push(v),
+                Err(_) => break,
+            }
+        }
+        if let Some(s) = self.screens.first() {
+            (self.mon, self.scale) = (s.rect, s.scale);
+        }
+        for (o, s) in self.others.iter_mut().zip(self.screens.iter().skip(1)) {
+            (o.mon, o.scale) = (s.rect, s.scale);
+        }
+    }
+
+    /// Por si se conectó o quitó un monitor sin que llegara el aviso, o había un menú abierto.
+    pub fn poll_screens(&mut self) {
+        if !self.busy && screens(self.cfg.all_monitors) != self.screens {
+            self.place();
+        }
+    }
+
+    pub fn close_others(&mut self) {
+        self.others.drain(..).for_each(View::close);
+    }
+
     // ------------------------------------------------------ geometría
 
-    /// Coloca la ventana y reserva el borde de la pantalla.
+    /// Coloca las ventanas y reserva el borde de cada pantalla.
     pub fn place(&mut self) {
-        unsafe {
-            let m = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(m, &mut mi);
-            self.mon = mi.rcMonitor;
-            let (mut dx, mut dy) = (0, 0);
-            self.scale = match windows::Win32::UI::HiDpi::GetDpiForMonitor(
-                m,
-                windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI,
-                &mut dx,
-                &mut dy,
-            ) {
-                Ok(_) => dx as f32 / 96.0,
-                Err(_) => GetDpiForSystem() as f32 / 96.0,
-            };
+        if self.busy {
+            return;
         }
+        self.sync_views();
+        self.each(|d| d.place_view());
+        self.dirty = true;
+    }
+
+    fn place_view(&mut self) {
         self.reserve();
         let (mw, mh) = (self.mon.right - self.mon.left, self.mon.bottom - self.mon.top);
         let top = self.cfg.size.max(self.cfg.magnified) + PAD + MARGIN;
@@ -232,24 +478,50 @@ impl Dock {
         self.origin = (x, y);
         self.win = (w as f32 / self.scale, h as f32 / self.scale);
         self.canvas.resize(w, h, self.scale);
-        self.dirty = true;
     }
 
     fn reserve(&mut self) {
+        self.edge_off = 0;
+        if self.cfg.hides() || fake_screens().is_some() {
+            self.unreserve_view();
+            return;
+        }
+        if !self.appbar {
+            let mut d = APPBARDATA {
+                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                hWnd: self.hwnd,
+                uCallbackMessage: crate::WM_APPBAR,
+                ..Default::default()
+            };
+            self.appbar = crate::tray::appbar(ABM_NEW, &mut d) != 0;
+        }
+        let mut d = self.want_bar();
+        self.bar = d.rc;
+        self.edge_off = match self.cfg.position {
+            Pos::Bottom => self.mon.bottom - d.rc.bottom,
+            Pos::Left => d.rc.left - self.mon.left,
+            Pos::Right => self.mon.right - d.rc.right,
+        };
+        crate::tray::appbar(ABM_SETPOS, &mut d);
+    }
+
+    /// Otra barra se movió: recolocar solo si cambia lo nuestro, o dos docks se avisarían sin fin.
+    pub fn bar_moved(&mut self) {
+        let mut moved = false;
+        self.each(|d| moved |= d.appbar && d.want_bar().rc != d.bar);
+        if moved {
+            self.place();
+        }
+    }
+
+    /// El borde que toca reservar, sin pisar otras barras.
+    fn want_bar(&self) -> APPBARDATA {
         let mut d = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             hWnd: self.hwnd,
             uCallbackMessage: crate::WM_APPBAR,
             ..Default::default()
         };
-        self.edge_off = 0;
-        if self.cfg.autohide {
-            self.unreserve();
-            return;
-        }
-        if !self.appbar {
-            self.appbar = crate::tray::appbar(ABM_NEW, &mut d) != 0;
-        }
         let t = ((self.cfg.size + 2.0 * PAD + 2.0 * MARGIN) * self.scale) as i32;
         d.rc = self.mon;
         d.uEdge = match self.cfg.position {
@@ -259,36 +531,26 @@ impl Dock {
         };
         crate::tray::appbar(ABM_QUERYPOS, &mut d);
         match self.cfg.position {
-            Pos::Bottom => {
-                d.rc.top = d.rc.bottom - t;
-                self.edge_off = self.mon.bottom - d.rc.bottom;
-            }
-            Pos::Left => {
-                d.rc.right = d.rc.left + t;
-                self.edge_off = d.rc.left - self.mon.left;
-            }
-            Pos::Right => {
-                d.rc.left = d.rc.right - t;
-                self.edge_off = self.mon.right - d.rc.right;
-            }
+            Pos::Bottom => d.rc.top = d.rc.bottom - t,
+            Pos::Left => d.rc.right = d.rc.left + t,
+            Pos::Right => d.rc.left = d.rc.right - t,
         }
-        crate::tray::appbar(ABM_SETPOS, &mut d);
+        d
     }
 
     pub fn unreserve(&mut self) {
+        self.each(|d| d.unreserve_view());
+    }
+
+    fn unreserve_view(&mut self) {
         if self.appbar {
-            let mut d = APPBARDATA {
-                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                hWnd: self.hwnd,
-                ..Default::default()
-            };
-            crate::tray::appbar(ABM_REMOVE, &mut d);
+            remove_bar(self.hwnd);
             self.appbar = false;
         }
     }
 
     pub fn forget_appbar(&mut self) {
-        self.appbar = false;
+        self.each(|d| d.appbar = false);
     }
 
     /// (posición a lo largo del dock, distancia al borde de pantalla)
@@ -360,7 +622,7 @@ impl Dock {
             (None, Some((x, y))) => Some(self.axes(x, y).0),
             _ => None,
         }
-        .unwrap_or(self.last_focus());
+        .unwrap_or(self.focus);
         let big = if self.cfg.magnify { self.cfg.magnified.max(s) } else { s };
         let reach = REACH * (s + GAP);
         let (mut wants, mut grown) = (vec![], vec![]);
@@ -417,9 +679,6 @@ impl Dock {
         (v, firsts[0] - PAD, firsts[last] + grown[last] + PAD)
     }
 
-    fn last_focus(&self) -> f32 {
-        LAST.with(|l| l.get())
-    }
 
     fn thickness(&self) -> f32 {
         self.icon_size() + 2.0 * PAD
@@ -430,7 +689,38 @@ impl Dock {
         let (v, s, e) = self.layout();
         // Entre dos módulos juntos el cursor sigue dentro; en el hueco elástico, no.
         let over = self.modules(&v, s, e).iter().any(|(s, e)| a >= s - 4.0 && a <= e + 4.0);
-        (over || self.cfg.autohide && c <= MARGIN + 2.0) && c >= -2.0 && c <= self.thickness() + MARGIN + 2.0
+        (over || self.cfg.hides() && c <= MARGIN + 2.0) && c >= -2.0 && c <= self.thickness() + MARGIN + 2.0
+    }
+
+    /// El hueco del borde que el dock deja libre: ahí se muestra el escritorio.
+    fn catches_gap(&self) -> bool {
+        self.cfg.show_desktop && !self.cfg.hides() && self.shown > 0.5
+    }
+
+    pub fn on_gap(&self, x: f32, y: f32) -> bool {
+        let c = self.axes(x, y).1;
+        self.catches_gap() && c >= -2.0 && c <= self.thickness() + 2.0 * MARGIN && !self.in_panel(x, y) && self.hit(x, y).is_none()
+    }
+
+    /// La app bajo el cursor, si tiene ventanas que enseñar.
+    pub fn preview_target(&self) -> Option<String> {
+        if !self.cfg.previews || self.busy || self.dropping || self.drag.is_some() || self.shown < 0.9 || crate::vista::is_open() {
+            return None;
+        }
+        let (x, y) = self.mouse?;
+        let i = &self.items[self.hit(x, y)?];
+        (!i.wins.is_empty() || matches!(i.kind, Kind::MinWin(_))).then(|| i.id.clone())
+    }
+
+    /// Las ventanas de un elemento, en un orden que no cambia al usarlas.
+    pub fn previews(&mut self, id: &str) -> Vec<crate::minis::Mini> {
+        let Some(i) = self.item(id).cloned() else { return vec![] };
+        let mut v: Vec<(isize, String)> = match i.kind {
+            Kind::MinWin(h) => vec![(h, i.name)],
+            _ => i.wins.into_iter().map(|w| (w.hwnd, w.title)).collect(),
+        };
+        v.sort_by_key(|w| w.0);
+        v.into_iter().map(|(h, t)| (h, t, self.win_icon(h))).collect()
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
@@ -493,10 +783,10 @@ impl Dock {
     pub fn refresh(&mut self) {
         unsafe {
             let f = GetForegroundWindow();
-            if f != self.hwnd {
+            if !self.own(f) {
                 self.foreground = f.0 as isize;
             }
-            self.fullscreen = is_fullscreen(f, &self.mon);
+            self.each(|d| d.fullscreen = is_fullscreen(f, &d.mon));
         }
         self.flashed.remove(&self.foreground);
         let wins = self.scanner.scan();
@@ -697,20 +987,25 @@ impl Dock {
             }
         }
         self.items = new;
-        if let Some(k) = self.kbd {
-            self.kbd = Some(k.min(self.items.len() - 1));
-        }
-        if cfg!(feature = "sim") {
-            let (v, ..) = self.layout();
-            let s: String =
-                self.items.iter().zip(&v).map(|(i, s)| format!("{}\t{}\n", (s.base * self.scale) as i32, i.id)).collect();
-            let _ = std::fs::write(base_dir().join("sim.txt"), s);
-        }
+        let mut full = vec![];
+        self.each(|d| {
+            d.kbd = d.kbd.map(|k| k.min(d.items.len() - 1));
+            full.push(d.fullscreen);
+            if cfg!(feature = "sim") {
+                let (v, ..) = d.layout();
+                let s: String =
+                    d.items.iter().zip(&v).map(|(i, s)| format!("{}\t{}\n", (s.base * d.scale) as i32, i.id)).collect();
+                let main = d.hwnd.0 as isize == crate::MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+                let _ = std::fs::write(base_dir().join(if main { "sim.txt" } else { "sim2.txt" }), s);
+            }
+        });
+        // El orden depende de cuál es el activo, y eso solo no es un cambio.
+        full.sort();
         // Redibujar solo si algo visible cambió: en reposo el dock no gasta CPU.
         let sig = format!(
             "{:?} {:?}",
             self.items.iter().map(|i| (&i.id, &i.name, i.wins.is_empty(), i.badge, i.attention, i.dying, i.wins.iter().any(|w| w.hwnd == self.foreground))).collect::<Vec<_>>(),
-            (self.fullscreen, self.dark, self.trash_full, self.accent, &self.min_order)
+            (full, self.dark, self.trash_full, self.accent, &self.min_order)
         );
         if sig != self.sig {
             self.sig = sig;
@@ -889,19 +1184,49 @@ impl Dock {
 
     // ------------------------------------------------------ animación
 
-    fn want_shown(&self) -> bool {
-        if self.kbd.is_some() || self.busy || crate::vista::is_open() {
+    fn want_shown(&self, active: bool) -> bool {
+        if self.kbd.is_some() || active && (self.busy || crate::minis::is_open()) || crate::vista::is_open() {
             return true;
         }
         if self.fullscreen {
             return false;
         }
-        !self.cfg.autohide || self.mouse.is_some() || self.drag.is_some() || self.dropping || self.items.iter().any(|i| i.attention)
+        let free = !self.cfg.autohide && !(self.cfg.smart_hide && self.covered);
+        free || self.mouse.is_some() || self.drag.is_some() || self.dropping || self.items.iter().any(|i| i.attention)
+    }
+
+    /// ¿Alguna ventana pisa los módulos del dock?
+    pub fn poll_cover(&mut self) {
+        if !self.cfg.smart_hide {
+            return;
+        }
+        let (v, s, e) = self.layout();
+        let th = self.thickness();
+        let mine: Vec<RECT> = self
+            .modules(&v, s, e)
+            .iter()
+            .map(|(a, b)| {
+                let q = self.rect((a + b) / 2.0, MARGIN, b - a, th);
+                let at = |v: f32, o: i32| o + (v * self.scale).round() as i32;
+                RECT {
+                    left: at(q.x, self.origin.0),
+                    top: at(q.y, self.origin.1),
+                    right: at(q.x + q.w, self.origin.0),
+                    bottom: at(q.y + q.h, self.origin.1),
+                }
+            })
+            .collect();
+        self.covered = self
+            .items
+            .iter()
+            .flat_map(|i| &i.wins)
+            .filter_map(|w| apps::visible_rect(w.hwnd))
+            .any(|w| mine.iter().any(|m| overlap(m, &w)));
     }
 
     /// Con autoocultar: ¿el cursor toca el borde junto al dock?
     pub fn poll_edge(&mut self) {
-        if !self.cfg.autohide || self.fullscreen || self.mouse.is_some() || self.shown > 0.5 {
+        if !self.cfg.hides() || self.fullscreen || self.mouse.is_some() || self.shown > 0.5 {
             return;
         }
         let mut p = POINT::default();
@@ -911,6 +1236,10 @@ impl Dock {
             }
         }
         let m = &self.mon;
+        // El borde de este monitor puede ser el interior de otro.
+        if p.x < m.left || p.x >= m.right || p.y < m.top || p.y >= m.bottom {
+            return;
+        }
         let (at, a) = match self.cfg.position {
             Pos::Bottom => (p.y >= m.bottom - 2, (p.x - m.left) as f32),
             Pos::Left => (p.x <= m.left + 1, (p.y - m.top) as f32),
@@ -946,11 +1275,7 @@ impl Dock {
     pub fn frame(&mut self) -> bool {
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
         self.last = Instant::now();
-        let dragging = self.drag.as_ref().is_some_and(|d| d.active);
-        let near = self.kbd.is_some() || (self.mouse.is_some() && !dragging);
-        let mut moving = approach(&mut self.t, near as u8 as f32, dt * 14.0);
-        let show = self.want_shown();
-        moving |= approach(&mut self.shown, show as u8 as f32, dt * 11.0);
+        let mut moving = false;
         for i in &mut self.items {
             moving |= approach(&mut i.appear, !i.dying as u8 as f32, dt * 11.0);
             if let Some((t, secs)) = i.bounce {
@@ -964,14 +1289,26 @@ impl Dock {
         let n = self.items.len();
         self.items.retain(|i| !(i.dying && i.appear < 0.02));
         moving |= n != self.items.len();
+        // Lo común cambia en todos los monitores; el ratón, solo en el suyo.
+        let all = std::mem::take(&mut self.dirty) || moving;
+        let mut active = true;
+        self.each(|d| moving |= d.frame_view(dt, all, std::mem::take(&mut active)));
+        moving
+    }
+
+    fn frame_view(&mut self, dt: f32, all: bool, active: bool) -> bool {
+        let dragging = self.drag.as_ref().is_some_and(|d| d.active);
+        let near = self.kbd.is_some() || (self.mouse.is_some() && !dragging);
+        let mut moving = approach(&mut self.t, near as u8 as f32, dt * 14.0);
+        let show = self.want_shown(active);
+        moving |= approach(&mut self.shown, show as u8 as f32, dt * 11.0);
         if self.kbd.is_none() {
             if let Some((x, y)) = self.mouse {
-                let a = self.axes(x, y).0;
-                LAST.with(|l| l.set(a));
+                self.focus = self.axes(x, y).0;
             }
         }
-        if moving || self.dirty {
-            self.dirty = false;
+        if moving || all || self.redraw {
+            self.redraw = false;
             self.render();
         }
         moving
@@ -983,9 +1320,29 @@ impl Dock {
         if let Some(i) = self.icons.get(src) {
             return i.clone();
         }
-        let im = Image::of_app(src).map(Rc::new);
+        let im = match src.strip_prefix(OWN_ICON) {
+            Some(f) => Image::from_file(&icons_dir().join(f)),
+            None => Image::of_app(src),
+        }
+        .map(Rc::new);
         self.icons.insert(src.into(), im.clone());
         im
+    }
+
+    /// El icono elegido a mano para una app, si lo hay y se puede leer.
+    fn own_icon(&mut self, id: &str) -> Option<Rc<Image>> {
+        let f = format!("{OWN_ICON}{}", self.cfg.custom_icons.get(id)?);
+        self.icon(&f)
+    }
+
+    fn icon_of(&mut self, kind: &Kind) -> Option<Rc<Image>> {
+        let (id, src) = match kind {
+            Kind::App(p) => (p.id(), p.icon_src().to_string()),
+            Kind::Explorer => (Pin::builtin(PinKind::Explorer).id(), explorer_exe()),
+            Kind::WinSettings => (String::new(), apps::settings_pin().target),
+            _ => return None,
+        };
+        self.own_icon(&id).or_else(|| self.icon(&src))
     }
 
     /// Lleva una ventana minimizada al sitio de otra.
@@ -1009,23 +1366,21 @@ impl Dock {
 
     /// Icono de la app a la que pertenece una ventana.
     pub fn win_icon(&mut self, h: isize) -> Option<Rc<Image>> {
-        let src = self.items.iter().find(|i| i.wins.iter().any(|w| w.hwnd == h)).and_then(|i| match &i.kind {
-            Kind::App(p) => Some(p.icon_src().to_string()),
-            Kind::Explorer => Some(explorer_exe()),
-            Kind::WinSettings => Some(apps::settings_pin().target),
-            _ => None,
-        })?;
-        self.icon(&src)
+        let k = self.items.iter().find(|i| i.wins.iter().any(|w| w.hwnd == h))?.kind.clone();
+        self.icon_of(&k)
     }
 
     fn draw_icon(&mut self, kind: &Kind, q: R) {
         let k = q.w / 100.0;
         match kind {
-            Kind::Explorer => {
-                let im = self.icon(&explorer_exe());
+            Kind::Explorer | Kind::App(_) => {
+                let im = self.icon_of(kind);
                 self.draw_app(im, q);
             }
-            Kind::Start => icons::start(&self.canvas, q),
+            Kind::Start => match self.own_icon("Start") {
+                Some(im) => self.draw_app(Some(im), q),
+                None => icons::start(&self.canvas, q),
+            },
             Kind::Widgets => self.button(icons::WIDGETS, q, 62.0),
             Kind::TaskView => self.button(icons::TASK_VIEW, q, 62.0),
             Kind::TrayShown => self.button(icons::TRAY_SHOWN, q, 62.0),
@@ -1049,10 +1404,7 @@ impl Dock {
                     self.canvas.image(&im, q.inset(2.0 * k), 0.0, 1.0);
                 }
             }
-            Kind::App(p) => {
-                let im = self.icon(p.icon_src());
-                self.draw_app(im, q);
-            }
+
             Kind::MinGroup => {
                 // Dos ventanitas apiladas, con el icono de la última, y cuántas hay.
                 icons::window(&self.canvas, r(q.x + 14.0 * k, q.y, 84.0 * k, 84.0 * k));
@@ -1158,7 +1510,11 @@ impl Dock {
             // Casi invisible, pero hace que el borde de la pantalla también reciba clics.
             let mods = self.modules(&slots, s, e);
             let mut strips = mods.clone();
-            if self.cfg.autohide {
+            if self.catches_gap() {
+                let len = self.axis_len();
+                self.canvas.rr(self.rect(len / 2.0, 0.0, len, th + 2.0 * MARGIN), 0.0, rgba(0, 0.012));
+            }
+            if self.cfg.hides() {
                 strips = vec![if self.cfg.layout == Layout::Windows { (0.0, self.axis_len()) } else { (s, e) }];
             }
             for (a, b) in strips {
@@ -1259,7 +1615,7 @@ impl Dock {
                 let it = &self.items[h];
                 let text = it.name.clone();
                 // Con su panel abierto, la etiqueta lo taparía.
-                if !text.is_empty() && !(it.kind == Kind::MinGroup && crate::minis::is_open()) {
+                if !text.is_empty() && !crate::minis::shows(&it.id) {
                     self.label(&text, slots[h].center, off + PAD + slots[h].size + 12.0);
                 }
             }
@@ -1339,7 +1695,15 @@ impl Dock {
         self.item(id).map(|i| i.wins.clone()).unwrap_or_default()
     }
 
-    pub fn topmost(&self) {
+    pub fn topmost(&mut self) {
+        self.each(|d| {
+            if !d.fullscreen {
+                d.topmost_view();
+            }
+        });
+    }
+
+    fn topmost_view(&self) {
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
@@ -1349,9 +1713,8 @@ impl Dock {
     }
 }
 
-thread_local! {
-    static LAST: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
-}
+/// Delante del nombre de un icono elegido a mano, para no confundirlo con una ruta.
+const OWN_ICON: &str = "propio:";
 
 /// Mayor tamaño de icono que cabe en `room`, contando lo que crece al ampliarse.
 /// La suma de cos² sobre el alcance equivale a `REACH` iconos ampliados del todo.
@@ -1470,6 +1833,15 @@ mod tests {
         let v = spread(&[38.0, 900.0, 200.0], &[-9.0, 190.0, 1100.0], 1280.0, false);
         assert_eq!((v[0], v[2]), (EDGE, 1280.0 - EDGE - 200.0));
         assert!(v[1] >= v[0] + 38.0 + SPLIT && v[1] + 900.0 + SPLIT <= v[2] + 0.01);
+    }
+
+    #[test]
+    fn el_monitor_principal_va_primero() {
+        let s = |l: i32, t: i32| Screen { rect: RECT { left: l, top: t, right: l + 100, bottom: t + 100 }, scale: 1.0 };
+        let v = order(vec![(false, s(100, 0)), (false, s(-100, 0)), (true, s(0, 0))]);
+        assert_eq!(v.iter().map(|s| s.rect.left).collect::<Vec<_>>(), [0, -100, 100]);
+        // Dos ventanas que solo se tocan por el borde no se tapan.
+        assert!(!overlap(&s(0, 0).rect, &s(100, 0).rect) && overlap(&s(0, 0).rect, &s(99, 50).rect));
     }
 
     #[test]
