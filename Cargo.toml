@@ -1,0 +1,63 @@
+[package]
+name = "istmora"
+version = "0.7.0"
+authors = ["Eduardo Jalón"]
+license = "MIT"
+repository = "https://github.com/EduJalonT/Istmora"
+edition = "2021"
+description = "Dock e isla para el escritorio en una sola app"
+
+[features]
+# Solo para pruebas automáticas: ignora el cursor real y vuelca la disposición a sim.txt.
+sim = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-core = "0.58"
+# La isla dinámica y el cristal.
+isla = { path = "isla" }
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "implement",
+    "Foundation_Numerics",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security_Cryptography",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+# Compila rápido también en release: el trabajo pesado lo hace Direct2D.
+[profile.release]
+opt-level = 2
+debug = false
+strip = true
+incremental = true
